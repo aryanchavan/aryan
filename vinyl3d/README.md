@@ -26,3 +26,31 @@ Run with `-h` for all.
 - 0.12–0.16 mm layers, 0.4 mm nozzle, no supports; lay flat on the bed.
 - Grooves are cosmetic (0.2 mm deep, 0.8 mm pitch) — this is a display piece, not playable.
 - Black body + white/gold label looks best; pause at the layer where the label starts for a colour swap, or print it as a second part.
+
+---
+
+# Natural Wonder colour version (Bambu Lab X1 Carbon + AMS)
+
+    python3 make_vinyl.py --cover art/natural_wonder_cover.png --colors 4 \
+        --label-diameter 84 --label-rings 200 --label-segments 1080 --recess 0.8 \
+        --out output_natural_wonder
+
+Files in `output_natural_wonder/`:
+
+| File | Filament |
+|---|---|
+| `vinyl_body.stl` | black PLA (150 mm record, grooves, 84 mm label pocket) |
+| `vinyl_label_color1.stl` | cream `#DEDCCC` (title lettering, highlights) |
+| `vinyl_label_color2.stl` | tan / khaki `#90856C` |
+| `vinyl_label_color3.stl` | brown `#604D3B` |
+| `vinyl_label_color4.stl` | near-black `#180F0E` (can reuse the body's black) |
+| `label_preview.png` | what the finished label should look like |
+
+**Slicer (Bambu Studio):** select all 5 STLs at once -> import -> answer *Yes* to
+"load as a single object with multiple parts" -> assign each part a filament.
+They already sit in the right positions relative to each other.
+
+**Settings:** 0.4 mm nozzle, PLA, 0.12 mm layers, 3 walls, 15 % infill, 5+ top
+layers, ironing on top surface, prime tower on, 3-5 mm brim, textured/smooth
+PEI with glue stick. Print flat, no supports. Label is 0.8 mm deep, so only ~7
+layers need colour changes.

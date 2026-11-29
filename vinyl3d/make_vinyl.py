@@ -229,6 +229,142 @@ def label_mesh(img, a):
 
 
 # ----------------------------------------------------------------------------
+# Multi-colour label: posterise the cover into N flat colours, one STL each
+# ----------------------------------------------------------------------------
+
+def posterize(path, S, k, pad, seed=1):
+    """Return (label_map[S,S] int, palette[k,3] uint8, preview RGB image)."""
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    m = min(w, h)
+    im = im.crop(((w - m) // 2, (h - m) // 2, (w - m) // 2 + m, (h - m) // 2 + m))
+    # pad (replicating edge pixels) so the circular label can reach the corners'
+    # artwork instead of clipping it
+    px = int(m * pad)
+    arr = np.pad(np.asarray(im), ((px, px), (px, px), (0, 0)), mode="edge")
+    im = Image.fromarray(arr).resize((S, S), Image.LANCZOS)
+    im = ImageOps.autocontrast(im, cutoff=1)
+    im = im.filter(ImageFilter.UnsharpMask(radius=S / 250, percent=120, threshold=2))
+    x = np.asarray(im, dtype=np.float64).reshape(-1, 3)
+    # k-means++ seeding then Lloyd iterations on a subsample, biased to keep
+    # small bright details (title lettering) by seeding the lightest/darkest
+    rng = np.random.default_rng(seed)
+    sub = x[rng.choice(len(x), 60000, replace=False)]
+    lum = sub @ [0.299, 0.587, 0.114]
+    cent = [sub[lum.argmin()], sub[np.argsort(lum)[int(len(lum) * 0.995)]]]
+    while len(cent) < k:
+        d = np.min([((sub - c) ** 2).sum(1) for c in cent], axis=0)
+        cent.append(sub[rng.choice(len(sub), p=d / d.sum())])
+    cent = np.array(cent)
+    for _ in range(25):
+        lab = ((sub[:, None, :] - cent[None]) ** 2).sum(2).argmin(1)
+        for c in range(k):
+            if (lab == c).any():
+                cent[c] = sub[lab == c].mean(0)
+    d = np.stack([((x - c) ** 2).sum(1) for c in cent], axis=1)
+    labels = d.argmin(1).reshape(S, S)
+    # majority (mode) filter to remove isolated speckle
+    for _ in range(2):
+        pad_l = np.pad(labels, 1, mode="edge")
+        votes = np.zeros((k, S, S), np.int16)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                v = pad_l[dy:dy + S, dx:dx + S]
+                for c in range(k):
+                    votes[c] += (v == c)
+        labels = votes.argmax(0)
+    pal = np.clip(cent, 0, 255).astype(np.uint8)
+    return labels, pal, Image.fromarray(pal[labels])
+
+
+def colour_part_meshes(labels, k, a):
+    """One watertight mesh per colour: union of polar cells, flat top at the
+    record surface, bottom at the recess floor."""
+    S = labels.shape[0]
+    r_in, r_out = a.hole / 2, a.label_diameter / 2 - a.clearance
+    z0, z1 = a.thickness - a.recess, a.thickness
+    nr, nt = a.label_rings, a.label_segments
+    rs = np.linspace(r_in, r_out, nr + 1)
+    th = np.linspace(0, 2 * np.pi, nt, endpoint=False)
+    # label per cell, sampled at cell centres
+    rc = (rs[:-1] + rs[1:]) / 2
+    tc = th + np.pi / nt
+    Rc, Tc = np.meshgrid(rc, tc, indexing="ij")
+    u = np.clip((S / 2 + Rc / (a.label_diameter / 2) * (S / 2 - 1) * np.cos(Tc)).round().astype(int), 0, S - 1)
+    v = np.clip((S / 2 - Rc / (a.label_diameter / 2) * (S / 2 - 1) * np.sin(Tc)).round().astype(int), 0, S - 1)
+    cell = labels[v, u].copy()                           # (nr, nt)
+    # Remove corner-only contacts (two same-colour cells touching diagonally
+    # with the other two cells of the 2x2 block a different colour): they make
+    # non-manifold vertices.  Grow the part by one cell until none remain.
+    for _ in range(50):
+        changed = 0
+        A = cell[:-1, :]
+        B = np.roll(cell, -1, axis=1)[:-1, :]            # (i, j+1)
+        C = cell[1:, :]                                  # (i+1, j)
+        D = np.roll(cell, -1, axis=1)[1:, :]             # (i+1, j+1)
+        m1 = (A == D) & (B != A) & (C != A)              # A,D diagonal
+        m2 = (B == C) & (A != B) & (D != B)              # B,C anti-diagonal
+        ii, jj = np.nonzero(m1)
+        if len(ii):
+            cell[ii, (jj + 1) % nt] = cell[ii, jj]
+            changed += len(ii)
+        ii, jj = np.nonzero(m2 & ~m1)
+        if len(ii):
+            cell[ii, jj] = cell[ii, (jj + 1) % nt]
+            changed += len(ii)
+        if not changed:
+            break
+
+    R, TH = np.meshgrid(rs, th, indexing="ij")           # vertex grid (nr+1, nt)
+    X, Y = R * np.cos(TH), R * np.sin(TH)
+    top = np.stack([X, Y, np.full_like(X, z1)], -1).reshape(-1, 3)
+    bot = np.stack([X, Y, np.full_like(X, z0)], -1).reshape(-1, 3)
+    allv = np.concatenate([top, bot])
+    nb = len(top)
+    vid = lambda i, j: (i * nt + (j % nt))               # top vertex index
+    parts = []
+    for c in range(k):
+        M = cell == c
+        ii, jj = np.nonzero(M)
+        F = []
+        A_, B_, C_, D_ = vid(ii, jj), vid(ii + 1, jj), vid(ii + 1, jj + 1), vid(ii, jj + 1)
+        F += [np.stack([A_, B_, C_], -1), np.stack([A_, C_, D_], -1)]                 # top +z
+        F += [np.stack([A_ + nb, C_ + nb, B_ + nb], -1), np.stack([A_ + nb, D_ + nb, C_ + nb], -1)]  # bottom -z
+        up = lambda t: t                                                           # top idx
+        dn = lambda t: t + nb                                                      # bottom idx
+        # inner wall (-r): neighbour inward missing
+        miss = (ii == 0) | ~M[np.maximum(ii - 1, 0), jj]
+        i0, j0 = ii[miss], jj[miss]
+        p, q = vid(i0, j0), vid(i0, j0 + 1)
+        F += [np.stack([dn(p), up(q), dn(q)], -1), np.stack([dn(p), up(p), up(q)], -1)]
+        # outer wall (+r)
+        miss = (ii == nr - 1) | ~M[np.minimum(ii + 1, nr - 1), jj]
+        i0, j0 = ii[miss], jj[miss]
+        p, q = vid(i0 + 1, j0), vid(i0 + 1, j0 + 1)
+        F += [np.stack([dn(p), dn(q), up(q)], -1), np.stack([dn(p), up(q), up(p)], -1)]
+        # wall at theta_j (normal -theta): neighbour j-1 missing
+        miss = ~M[ii, (jj - 1) % nt]
+        i0, j0 = ii[miss], jj[miss]
+        p, q = vid(i0, j0), vid(i0 + 1, j0)
+        F += [np.stack([dn(p), dn(q), up(q)], -1), np.stack([dn(p), up(q), up(p)], -1)]
+        # wall at theta_{j+1} (normal +theta): neighbour j+1 missing
+        miss = ~M[ii, (jj + 1) % nt]
+        i0, j0 = ii[miss], jj[miss]
+        p, q = vid(i0, j0 + 1), vid(i0 + 1, j0 + 1)
+        F += [np.stack([dn(p), up(q), dn(q)], -1), np.stack([dn(p), up(p), up(q)], -1)]
+        f = np.concatenate(F)
+        used = np.unique(f)
+        remap = np.full(len(allv), -1, np.int64)
+        remap[used] = np.arange(len(used))
+        parts.append((allv[used], remap[f]))
+    return parts
+
+
+def hex_(c):
+    return "#%02X%02X%02X" % tuple(int(v) for v in c)
+
+
+# ----------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -257,6 +393,11 @@ def main():
     ap.add_argument("--label-segments", type=int, default=720)
     ap.add_argument("--label-rings", type=int, default=160)
     ap.add_argument("--img-size", type=int, default=1400)
+    ap.add_argument("--colors", type=int, default=0,
+                    help="with --cover: posterise into N flat colours and write one label STL per colour "
+                         "(for multi-colour printers, e.g. Bambu X1C + AMS = 4)")
+    ap.add_argument("--cover-pad", type=float, default=0.06,
+                    help="with --colors: extra border around the cover so a circular label doesn't clip it")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -266,6 +407,31 @@ def main():
     ok, vol = check_mesh(bv, bf)
     write_stl(os.path.join(a.out, "vinyl_body.stl"), bv, bf, "vinyl_body")
     print(f"body : {len(bf):>8} tris  watertight={ok}  volume={vol/1000:.1f} cm3")
+
+    # multi-colour label (one STL per filament)
+    if a.cover and a.colors:
+        for old in os.listdir(a.out):
+            if old.startswith("vinyl_label"):
+                os.remove(os.path.join(a.out, old))
+        labels, pal, prev = posterize(a.cover, a.img_size, a.colors, a.cover_pad)
+        prev.save(os.path.join(a.out, "label_preview.png"))
+        parts = colour_part_meshes(labels, a.colors, a)
+        lines = []
+        allv = []
+        # order parts light -> dark for readability
+        order = np.argsort([-(p @ [0.299, 0.587, 0.114]) for p in pal.astype(float)])
+        for n, c in enumerate(order, 1):
+            v, f = parts[c]
+            ok2, vol2 = check_mesh(v, f)
+            fn = f"vinyl_label_color{n}.stl"
+            write_stl(os.path.join(a.out, fn), v, f, fn)
+            lines.append(f"{fn}: {hex_(pal[c])}  ({vol2/1000:.2f} cm3, watertight={ok2})")
+            allv.append(v)
+        open(os.path.join(a.out, "filament_palette.txt"), "w").write("\n".join(lines) + "\n")
+        print("\n".join(lines))
+        bb = np.concatenate([bv] + allv)
+        print("bbox mm:", np.round(bb.min(0), 2), "->", np.round(bb.max(0), 2))
+        return
 
     # label
     if a.cover:
