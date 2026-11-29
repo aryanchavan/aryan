@@ -1,0 +1,4 @@
+vinyl_label_color1.stl: #DEDCCC  (0.42 cm3, watertight=True)
+vinyl_label_color2.stl: #90856C  (1.13 cm3, watertight=True)
+vinyl_label_color3.stl: #604D3B  (1.33 cm3, watertight=True)
+vinyl_label_color4.stl: #180F0E  (1.52 cm3, watertight=True)
