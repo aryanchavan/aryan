@@ -360,6 +360,75 @@ def colour_part_meshes(labels, k, a):
     return parts
 
 
+def single_piece_mesh(labels, pal, a):
+    """ONE watertight solid: grooved disc whose label zone is a stepped relief
+    (one height level per colour).  Colour comes from filament changes at the
+    level heights, so no separate parts are needed.  Returns verts, faces, info."""
+    S = labels.shape[0]
+    R, T = a.diameter / 2, a.thickness
+    hole_r, label_r = a.hole / 2, a.label_diameter / 2
+    k = len(pal)
+    lum = pal.astype(float) @ [0.299, 0.587, 0.114]
+    order = np.argsort(lum)                      # darkest first -> lowest level
+    rank = np.empty(k, int)
+    rank[order] = np.arange(k)
+    nt = a.label_segments
+    th = np.linspace(0, 2 * np.pi, nt, endpoint=False)
+
+    # radial rows: fine uniform rows over the label zone, then the exact groove profile
+    n_l = int((label_r - hole_r) / a.row_step)
+    r_label = np.linspace(hole_r, label_r, n_l, endpoint=False)
+    prof = body_profile(a)
+    top = []
+    for r, z in prof[2:]:
+        top.append((r, z))
+        if abs(r - label_r) < 1e-9:
+            break
+    top = np.array(top[::-1])                    # ascending radius, starts at (label_r, T)
+    r_prof, z_prof = top[:, 0].copy(), top[:, 1].copy()
+    for i in range(1, len(r_prof)):              # turn vertical steps into 0.01 mm slopes
+        if r_prof[i] <= r_prof[i - 1] + 1e-6:
+            r_prof[i] = r_prof[i - 1] + 0.01
+    rows = np.concatenate([r_label, r_prof])
+    nrow = len(rows)
+
+    Z = np.empty((nrow, nt))
+    Rm, TH = np.meshgrid(r_label, th, indexing="ij")
+    u = np.clip((S / 2 + Rm / label_r * (S / 2 - 1) * np.cos(TH)).round().astype(int), 0, S - 1)
+    v = np.clip((S / 2 - Rm / label_r * (S / 2 - 1) * np.sin(TH)).round().astype(int), 0, S - 1)
+    level = rank[labels[v, u]].astype(float)
+    level[Rm > label_r - a.border] = 0           # dark border ring around the label
+    Z[:n_l] = T + level * a.level_step
+    Z[n_l:] = z_prof[:, None]
+
+    RR, TT = np.meshgrid(rows, th, indexing="ij")
+    topv = np.stack([RR * np.cos(TT), RR * np.sin(TT), Z], -1).reshape(-1, 3)
+    nb = len(topv)
+    Rb = np.array([rows[0], rows[-1]])
+    bot = np.concatenate([np.stack([Rb[0] * np.cos(th), Rb[0] * np.sin(th), np.zeros(nt)], -1),
+                          np.stack([Rb[1] * np.cos(th), Rb[1] * np.sin(th), np.zeros(nt)], -1)])
+    verts = np.concatenate([topv, bot])
+    bi, bo = nb, nb + nt
+    j = np.arange(nt)
+    j1 = (j + 1) % nt
+    F = []
+    i = np.arange(nrow - 1)[:, None]
+    jj, jj1 = j[None, :], j1[None, :]
+    a_, b_, c_, d_ = i * nt + jj, (i + 1) * nt + jj, (i + 1) * nt + jj1, i * nt + jj1
+    F += [np.stack([a_, b_, c_], -1).reshape(-1, 3), np.stack([a_, c_, d_], -1).reshape(-1, 3)]
+    t_j, t_j1 = (nrow - 1) * nt + j, (nrow - 1) * nt + j1           # outer wall (+r)
+    b_j, b_j1 = bo + j, bo + j1
+    F += [np.stack([b_j, b_j1, t_j1], -1), np.stack([b_j, t_j1, t_j], -1)]
+    t_j, t_j1 = j, j1                                               # inner (hole) wall (-r)
+    b_j, b_j1 = bi + j, bi + j1
+    F += [np.stack([b_j, t_j1, b_j1], -1), np.stack([b_j, t_j, t_j1], -1)]
+    A, B, C, D = bi + j, bo + j, bo + j1, bi + j1                   # bottom (-z)
+    F += [np.stack([A, C, B], -1), np.stack([A, D, C], -1)]
+    faces = np.concatenate(F)
+    info = dict(order=order, pal=pal[order], level_z=[T + n * a.level_step for n in range(k)])
+    return verts, faces, info
+
+
 def hex_(c):
     return "#%02X%02X%02X" % tuple(int(v) for v in c)
 
@@ -396,6 +465,12 @@ def main():
     ap.add_argument("--colors", type=int, default=0,
                     help="with --cover: posterise into N flat colours and write one label STL per colour "
                          "(for multi-colour printers, e.g. Bambu X1C + AMS = 4)")
+    ap.add_argument("--single", action="store_true",
+                    help="with --cover --colors N: write ONE solid STL (stepped relief; colour by filament "
+                         "changes at the level heights) instead of separate parts")
+    ap.add_argument("--level-step", type=float, default=0.36, help="height of each colour level, mm")
+    ap.add_argument("--row-step", type=float, default=0.12, help="radial mesh step over the label, mm")
+    ap.add_argument("--border", type=float, default=0.8, help="dark border ring width on the label, mm")
     ap.add_argument("--cover-pad", type=float, default=0.06,
                     help="with --colors: extra border around the cover so a circular label doesn't clip it")
     a = ap.parse_args()
@@ -407,6 +482,25 @@ def main():
     ok, vol = check_mesh(bv, bf)
     write_stl(os.path.join(a.out, "vinyl_body.stl"), bv, bf, "vinyl_body")
     print(f"body : {len(bf):>8} tris  watertight={ok}  volume={vol/1000:.1f} cm3")
+
+    # one-piece version
+    if a.cover and a.colors and a.single:
+        labels, pal, prev = posterize(a.cover, a.img_size, a.colors, a.cover_pad)
+        sv, sf, info = single_piece_mesh(labels, pal, a)
+        ok3, vol3 = check_mesh(sv, sf)
+        if vol3 < 0:
+            sf = sf[:, ::-1].copy()
+        write_stl(os.path.join(a.out, "vinyl_single_piece.stl"), sv, sf, "vinyl_single")
+        lines = [f"single piece: {len(sf)} tris watertight={ok3} volume={abs(vol3)/1000:.1f} cm3",
+                 f"bbox mm: {np.round(sv.min(0),2)} -> {np.round(sv.max(0),2)}",
+                 "Filament plan (bottom to top):",
+                 f"  0.00 - {info['level_z'][0]:.2f} mm : {hex_(info['pal'][0])}  (body, grooves, darkest tone)"]
+        for n in range(1, len(info["pal"])):
+            lines.append(f"  colour change at Z={info['level_z'][n-1]:.2f} mm -> {hex_(info['pal'][n])}"
+                         f"  (prints up to {info['level_z'][n]:.2f} mm)")
+        open(os.path.join(a.out, "colour_change_plan.txt"), "w").write("\n".join(lines) + "\n")
+        print("\n".join(lines))
+        return
 
     # multi-colour label (one STL per filament)
     if a.cover and a.colors:

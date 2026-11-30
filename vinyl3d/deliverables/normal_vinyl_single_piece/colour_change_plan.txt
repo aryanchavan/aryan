@@ -1,0 +1,7 @@
+single piece: 1088640 tris watertight=True volume=43.9 cm3
+bbox mm: [-75. -75.   0.] -> [75.   75.    3.48]
+Filament plan (bottom to top):
+  0.00 - 2.40 mm : #180F0E  (body, grooves, darkest tone)
+  colour change at Z=2.40 mm -> #604D3B  (prints up to 2.76 mm)
+  colour change at Z=2.76 mm -> #90856C  (prints up to 3.12 mm)
+  colour change at Z=3.12 mm -> #DEDCCC  (prints up to 3.48 mm)
